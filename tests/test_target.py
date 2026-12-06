@@ -13,7 +13,7 @@ import pytest
 
 from dissect.target import loader
 from dissect.target.containers.raw import RawContainer
-from dissect.target.exceptions import FilesystemError, TargetError
+from dissect.target.exceptions import ContainerError, FilesystemError, LoaderError, TargetError
 from dissect.target.filesystem import VirtualFilesystem
 from dissect.target.filesystems.dir import DirectoryFilesystem
 from dissect.target.helpers.fsutil import TargetPath
@@ -21,7 +21,7 @@ from dissect.target.helpers.record import ChildTargetRecord
 from dissect.target.loaders.dir import DirLoader
 from dissect.target.loaders.raw import RawLoader
 from dissect.target.loaders.vbox import VBoxLoader
-from dissect.target.target import Event, Target, TargetLogAdapter, log
+from dissect.target.target import Event, Target, TargetLogAdapter, _format_chain, log
 from tests._utils import absolute_path
 
 if TYPE_CHECKING:
@@ -659,14 +659,20 @@ def test_open_uri(opener: Callable[[str | Path], Target]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("opener"),
+    ("opener", "reports_unknown_scheme"),
     [
-        pytest.param(Target.open, id="target-open"),
-        pytest.param(lambda x: next(Target.open_all([x])), id="target-open-all"),
+        pytest.param(Target.open, False, id="target-open"),
+        pytest.param(lambda x: next(Target.open_all([x])), True, id="target-open-all"),
     ],
 )
 @pytest.mark.skipif(platform.system() == "Windows", reason="Unix-specific test")
-def test_open_uri_path(opener: Callable[[str | Path], Target], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_uri_path(
+    opener: Callable[[str | Path], Target],
+    reports_unknown_scheme: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     (tmp_path / "mock:").mkdir()
     (tmp_path / "mock:" / "file").write_bytes(b"I'm a hard drive!")
 
@@ -679,12 +685,22 @@ def test_open_uri_path(opener: Callable[[str | Path], Target], tmp_path: Path, m
     assert target._loader.path == Path("mock:/file")
     assert target._loader.parsed_path is None
 
-    # If we pass it in as a string and we have no loader for it, it should still be treated as a local path
-    target = opener("mock:/file")
-    assert target.path == Path("mock:/file")
-    assert isinstance(target._loader, RawLoader)
-    assert target._loader.path == Path("mock:/file")
-    assert target._loader.parsed_path is None
+    # Target.open still falls back to the local path when no loader registers the scheme.
+    # open_all reports the scheme instead of handing the URI to a file loader.
+    # Bound methods are new objects on each access, so the flag selects the case.
+    if not reports_unknown_scheme:
+        target = opener("mock:/file")
+        assert target.path == Path("mock:/file")
+        assert isinstance(target._loader, RawLoader)
+        assert target._loader.path == Path("mock:/file")
+        assert target._loader.parsed_path is None
+    else:
+        with (
+            caplog.at_level(logging.ERROR, logger="dissect.target.target"),
+            pytest.raises(TargetError, match="Failed to find any loader"),
+        ):
+            opener("mock:/file")
+        assert "Unknown scheme 'mock' in mock:/file" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -775,21 +791,144 @@ def test_exception_invalid_path() -> None:
 
     with pytest.raises(
         TargetError,
-        match=r"Failed to find any loader for targets: \['smb://invalid'\]",
+        match=r"Failed to load any of the targets: \['smb://invalid'\]",
     ):
         next(Target.open_all("smb://invalid"))
 
-    # If no loader was found (eg. a loader was found but crashed),
-    # but the given path does exist, throw a sensible error message.
+    # A loader was found, but loading the target failed.
     with (  # noqa: PT012
         pytest.raises(
             TargetError,
-            match=r"Failed to find any loader for targets:",
+            match=r"Failed to load any of the targets:",
         ),
         patch("dissect.target.loaders.tar.TarLoader.map") as map,
     ):
         map.side_effect = Exception
         next(Target.open_all(str(absolute_path("_data/loaders/tar/test-archive.tar"))))
+
+
+def _chain(outer: BaseException, cause: BaseException) -> BaseException:
+    outer.__cause__ = cause
+    return outer
+
+
+def test_format_chain() -> None:
+    """The cause chain is one line, outermost first, without a message that is already there."""
+    assert _format_chain(None) == ""
+    assert _format_chain(ValueError("bad")) == "ValueError: bad"
+    assert _format_chain(EOFError()) == "EOFError"
+    assert _format_chain(IndexError("list index out of range")) == "IndexError: list index out of range"
+    assert _format_chain(TargetError("could not load")) == "could not load"
+    assert _format_chain(TargetError("")) == ""
+
+    missing = FileNotFoundError(2, "No such file or directory", "x")
+    assert _format_chain(missing) == f"FileNotFoundError: {missing}"
+
+    opened = _chain(
+        ContainerError("Failed to open container disk.E01"),
+        ValueError("Invalid EWF signature in segment 0, got b'not a re'"),
+    )
+    assert _format_chain(opened) == (
+        "Failed to open container disk.E01: ValueError: Invalid EWF signature in segment 0, got b'not a re'"
+    )
+    assert _format_chain(_chain(ContainerError("Failed to open container disk.vhdx"), EOFError())) == (
+        "Failed to open container disk.vhdx: EOFError"
+    )
+
+    archive = ContainerError("missing the first file")
+    assert _format_chain(_chain(LoaderError(f"Failed to open TIBX archive: {archive}"), archive)) == (
+        "Failed to open TIBX archive: missing the first file"
+    )
+
+    # The type prefix is part of the message that is compared, so a builtin cause is kept.
+    bad = ValueError("bad")
+    assert _format_chain(_chain(LoaderError(f"Failed to open: {bad}"), bad)) == "Failed to open: bad: ValueError: bad"
+
+
+class _InitBoom(loader.Loader):
+    def __init__(self, path: Path, **kwargs):
+        raise EOFError
+
+
+class _MissingBoom(loader.Loader):
+    def __init__(self, path: Path, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "x")
+
+
+class _MapBoom(loader.Loader):
+    def __init__(self, path: Path, **kwargs):
+        super().__init__(path, resolve=False, **kwargs)
+
+    def map(self, target: Target) -> None:
+        cause = ValueError("Invalid EWF signature in segment 0, got b'not a re'")
+        err = ContainerError("Failed to open container disk.E01")
+        err.__cause__ = cause
+        raise err
+
+
+def test_open_all_logs_loader_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A failed loader logs its cause at error level, and says the target failed to load."""
+    path = tmp_path / "disk.E01"
+    path.write_bytes(b"not a real disk")
+    missing = FileNotFoundError(2, "No such file or directory", "x")
+
+    with (
+        patch.object(loader, "find_loader", return_value=_InitBoom),
+        caplog.at_level(logging.DEBUG, logger="dissect.target.target"),
+        pytest.raises(TargetError, match="Failed to load any of the targets"),
+    ):
+        list(Target.open_all([path]))
+
+    assert f"{path}: Failed to initiate loader: EOFError" in caplog.text
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert errors
+    assert all(record.exc_info is None for record in errors)
+    assert any(record.exc_info for record in caplog.records if record.levelno == logging.DEBUG)
+
+    caplog.clear()
+    with (
+        patch.object(loader, "find_loader", return_value=_MissingBoom),
+        caplog.at_level(logging.ERROR, logger="dissect.target.target"),
+        pytest.raises(TargetError, match="Failed to load any of the targets"),
+    ):
+        list(Target.open_all([path]))
+
+    assert f"Failed to initiate loader: FileNotFoundError: {missing}" in caplog.text
+
+    caplog.clear()
+    with (
+        patch.object(loader, "find_loader", return_value=_MapBoom),
+        caplog.at_level(logging.ERROR, logger="dissect.target.target"),
+        pytest.raises(TargetError, match="Failed to load any of the targets"),
+    ):
+        list(Target.open_all([path]))
+
+    assert (
+        f"Failed to load target with loader _MapBoom({str(path)!r}): "
+        "Failed to open container disk.E01: "
+        "ValueError: Invalid EWF signature in segment 0, got b'not a re'"
+    ) in caplog.text
+    assert f"Failed to load target: {path}" not in caplog.text
+
+
+def test_open_all_unknown_scheme_and_missing_loader(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """An unknown scheme is reported, and only a path no loader recognises keeps the old error."""
+    with (
+        caplog.at_level(logging.ERROR, logger="dissect.target.target"),
+        pytest.raises(TargetError, match=r"Failed to find any loader for targets: \['foo://bar'\]"),
+    ):
+        list(Target.open_all(["foo://bar"]))
+
+    assert "Unknown scheme 'foo' in foo://bar" in caplog.text
+    assert "Provided target path does not exist" not in caplog.text
+
+    # No loader class accepts the path. An empty directory is not usable here: VmSupportLoader.detect
+    # raises StopIteration on it, which is separate from this message.
+    with (
+        patch.object(loader, "find_loader", return_value=None),
+        pytest.raises(TargetError, match="Failed to find any loader for targets"),
+    ):
+        list(Target.open_all([tmp_path]))
 
 
 def test_list_children() -> None:
